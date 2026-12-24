@@ -1,0 +1,51 @@
+{
+  "my-web-app": {
+    "path": "C:\\Users\\developer\\Projects\\my-web-app",
+    "editor": "code",
+    "browser": "helium",
+    "url": "http://localhost:5173",
+    "wsl": false,
+    "db_checks": [
+      "backend/app.db"
+    ],
+    "env": {
+      "file": ".env",
+      "example": ".env.example",
+      "secrets": [
+        { "key": "JWT_SECRET", "kind": "token", "bytes": 48 },
+        { "key": "ADMIN_PASSWORD", "kind": "password" }
+      ],
+      "prompts": [
+        { "key": "ADMIN_EMAIL", "label": "Admin email", "default": "admin@localhost" }
+      ]
+    },
+    "setup_commands": [
+      {
+        "name": "create-admin",
+        "cmd": [".venv\\Scripts\\python.exe", "scripts/create_admin.py"],
+        "cwd": "backend",
+        "env_keys": ["ADMIN_EMAIL", "ADMIN_PASSWORD"]
+      }
+    ],
+    "services": [
+      {
+        "name": "backend",
+        "cmd": [".venv\\Scripts\\uvicorn.exe", "app.main:app", "--reload", "--port", "8000"],
+        "cwd": "backend",
+        "port": 8000
+      },
+      {
+        "name": "frontend",
+        "cmd": ["npm.cmd", "run", "dev", "--", "--port", "5173"],
+        "cwd": "frontend",
+        "port": 5173
+      }
+    ]
+  },
+  "systems-lab": {
+    "path": "C:\\Users\\developer\\Coursework\\os-lab",
+    "editor": "code",
+    "wsl": true,
+    "services": []
+  }
+}
