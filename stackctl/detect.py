@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -50,16 +51,28 @@ def _detect_py_runner(root: Path, sub: Path) -> list[str]:
             return ["poetry", "run"]
         if (folder / "Pipfile").exists():
             return ["pipenv", "run"]
-    for base in (sub, root):
-        for rel in (
+    venv_candidates = (
+        (
             Path(".venv/Scripts/python.exe"),
             Path("venv/Scripts/python.exe"),
             Path(".venv/bin/python"),
             Path("venv/bin/python"),
-        ):
+        )
+        if os.name == "nt"
+        else (
+            Path(".venv/bin/python"),
+            Path("venv/bin/python"),
+            Path(".venv/Scripts/python.exe"),
+            Path("venv/Scripts/python.exe"),
+        )
+    )
+    for base in (sub, root):
+        for rel in venv_candidates:
             cand = base / rel
             if cand.exists():
                 return [str(cand.relative_to(sub)) if base == sub else str(cand)]
+    if os.name != "nt" and not shutil.which("python") and shutil.which("python3"):
+        return ["python3"]
     return ["python"]
 
 
@@ -67,7 +80,12 @@ def _find_uvicorn_cmd(root: Path, sub: Path) -> list[str]:
     runner = _detect_py_runner(root, sub)
     if runner[0] in {"uv", "poetry", "pipenv"}:
         return [*runner, "uvicorn"]
-    for rel in (Path(".venv/Scripts/uvicorn.exe"), Path(".venv/bin/uvicorn")):
+    uvicorn_rels = (
+        (Path(".venv/Scripts/uvicorn.exe"), Path(".venv/bin/uvicorn"))
+        if os.name == "nt"
+        else (Path(".venv/bin/uvicorn"), Path(".venv/Scripts/uvicorn.exe"))
+    )
+    for rel in uvicorn_rels:
         cand = sub / rel
         if cand.exists():
             return [str(rel)]
