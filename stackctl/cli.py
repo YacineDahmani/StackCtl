@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import getpass
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -50,12 +52,13 @@ from stackctl.procs import (
 from stackctl.state import (
     ProcessRecord,
     load_state,
+    record_key,
     record_process,
     remove_process,
 )
 from stackctl.ui import badge, confirm, print_error, print_warn, render_table
 
-SUBCOMMANDS = frozenset({"list", "status", "kill", "init", "env", "config", "detect", "doctor", "_run"})
+SUBCOMMANDS = frozenset({"list", "status", "kill", "restart", "init", "env", "config", "detect", "doctor", "_run"})
 
 
 def _get_project(projects: dict[str, ProjectSpec], name: str) -> ProjectSpec | None:
@@ -68,6 +71,15 @@ def _get_project(projects: dict[str, ProjectSpec], name: str) -> ProjectSpec | N
 def _slugify(name: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", name.strip()).strip("-_").lower()
     return slug or "app"
+
+
+def _unknown_project_error(name: str, projects: dict[str, ProjectSpec]) -> None:
+    close = difflib.get_close_matches(name, list(projects.keys()), n=2, cutoff=0.5)
+    if close:
+        hint = f"Did you mean '{close[0]}'? Or run 'stackctl list'."
+    else:
+        hint = "Run 'stackctl list' or 'stackctl init' to add it."
+    print_error(f"No project named '{name}'.", fix=hint)
 
 
 def _apply_env_fixes(project: ProjectSpec, audit: EnvAudit, *, rotate: bool = False) -> bool:
@@ -128,6 +140,41 @@ def _apply_env_fixes(project: ProjectSpec, audit: EnvAudit, *, rotate: bool = Fa
     return True
 
 
+def _resolve_cmd(cmd: tuple[str, ...], cwd: Path) -> list[str]:
+    parts = list(cmd)
+    if not parts:
+        return parts
+    head = parts[0]
+    if "/" in head or "\\" in head:
+        exe = Path(head)
+        if not exe.is_absolute():
+            candidate = cwd / exe
+            if candidate.exists():
+                parts[0] = str(candidate.resolve())
+                return parts
+            # Cross-platform fallback for shared .sctl.json venv paths
+            norm = head.replace("\\", "/")
+            alt = None
+            if os.name != "nt" and "/Scripts/" in norm:
+                alt = norm.replace("/Scripts/", "/bin/")
+                if alt.lower().endswith(".exe"):
+                    alt = alt[:-4]
+            elif os.name == "nt" and "/bin/" in norm:
+                alt = norm.replace("/bin/", "/Scripts/")
+                if not alt.lower().endswith(".exe"):
+                    alt = f"{alt}.exe"
+            if alt:
+                alt_cand = cwd / alt
+                if alt_cand.exists():
+                    parts[0] = str(alt_cand.resolve())
+                    return parts
+    elif os.name != "nt" and head.lower().endswith((".cmd", ".bat")):
+        bare = head.rsplit(".", 1)[0]
+        if shutil.which(bare):
+            parts[0] = bare
+    return parts
+
+
 def _run_setup_commands(project: ProjectSpec) -> int:
     if not project.setup_commands:
         print(f"{badge('OK')} No setup_commands configured for '{project.name}'.")
@@ -153,7 +200,7 @@ def _run_setup_commands(project: ProjectSpec) -> int:
             )
             return 1
         print(f"{badge('UP')} Running setup '{setup.name}'...")
-        res = subprocess.run(list(setup.cmd), cwd=str(cwd), env=proc_env, check=False)
+        res = subprocess.run(_resolve_cmd(setup.cmd, cwd), cwd=str(cwd), env=proc_env, check=False)
         if res.returncode != 0:
             print_error(f"Setup command '{setup.name}' exited with code {res.returncode}.")
             return res.returncode
@@ -207,22 +254,25 @@ def _cmd_status() -> int:
     projects = load_projects()
     state = load_state()
 
-    port_owners: dict[int, str] = {}
+    port_candidates: dict[int, list[str]] = {}
     target_ports = set(COMMON_DEV_PORTS)
     for raw_proj in projects.values():
         proj = merge_local_config(raw_proj)
         for svc in proj.services:
             if svc.port is not None:
                 target_ports.add(svc.port)
-                port_owners[svc.port] = f"{proj.name}:{svc.name}"
+                port_candidates.setdefault(svc.port, []).append(f"{proj.name}:{svc.name}")
 
     listening = list_listening_ports(target_ports)
     proc_names = list_process_names() if listening else {}
 
     tracked_rows: list[list[str]] = []
+    live_port_owners: dict[int, str] = {}
     for rec in sorted(state.values(), key=lambda r: (r.project, r.service)):
         alive = is_pid_matching(rec.pid, rec.create_time)
         status = "UP" if alive else "STALE"
+        if alive and rec.port is not None:
+            live_port_owners[rec.port] = f"{rec.project}:{rec.service}"
         tracked_rows.append(
             [
                 f"{rec.project}:{rec.service}",
@@ -237,10 +287,20 @@ def _cmd_status() -> int:
         print(render_table(["SERVICE", "STATE", "PID", "PORT"], tracked_rows, right_align={2, 3}))
         print()
 
+    def _owner_label(port: int) -> str:
+        if port in live_port_owners:
+            return live_port_owners[port]
+        matches = port_candidates.get(port, [])
+        if not matches:
+            return "untracked"
+        if len(matches) == 1:
+            return matches[0]
+        return f"{matches[0]} (+{len(matches) - 1} more)"
+
     port_rows: list[list[str]] = []
     for port in sorted(listening):
         pids = listening[port]
-        owner = port_owners.get(port, "untracked")
+        owner = _owner_label(port)
         if pids:
             for pid in pids:
                 port_rows.append([str(port), str(pid), proc_names.get(pid, "-"), owner])
@@ -251,28 +311,112 @@ def _cmd_status() -> int:
         print("Active dev ports:")
         print(render_table(["PORT", "PID", "PROCESS", "OWNER"], port_rows, right_align={0, 1}))
     elif not tracked_rows:
-        print("No tracked services or active dev ports.")
+        print("Nothing running right now.")
     return 0
 
 
-def _cmd_kill(project_name: str | None, *, assume_yes: bool) -> int:
+def _is_service_running(
+    project_name: str,
+    svc: object,
+    state: dict[str, ProcessRecord],
+) -> bool:
+    port = getattr(svc, "port", None)
+    if port is not None:
+        return is_port_open(port)
+    rec = state.get(record_key(project_name, getattr(svc, "name")))
+    if rec is None:
+        return False
+    return is_pid_matching(rec.pid, rec.create_time)
+
+
+def _select_services(
+    proj: ProjectSpec,
+    *,
+    service: str | None = None,
+    only_down: bool = False,
+) -> list | None:
+    if service is not None:
+        match = next((s for s in proj.services if s.name == service), None)
+        if match is None:
+            available = ", ".join(s.name for s in proj.services) or "none"
+            print_error(
+                f"No service named '{service}' in '{proj.name}'.",
+                fix=f"Available: {available}.",
+            )
+            return None
+        return [match]
+    if only_down:
+        state = load_state()
+        return [s for s in proj.services if not _is_service_running(proj.name, s, state)]
+    return list(proj.services)
+
+
+def _stop_tracked(project_name: str, service_name: str | None = None) -> int:
     state = load_state()
-    if project_name:
-        matches = [r for r in state.values() if r.project == project_name]
-        if not matches:
-            print(f"No tracked processes for '{project_name}'.")
-            return 0
-        for rec in matches:
-            if not is_pid_matching(rec.pid, rec.create_time):
-                remove_process(rec.project, rec.service, only_if_pid=rec.pid)
-                print(f"{badge('STALE')} Pruned stale record {rec.project}:{rec.service} (PID {rec.pid}).")
-                continue
-            ok = kill_process_tree(rec.pid)
+    matches = [
+        r
+        for r in state.values()
+        if r.project == project_name and (service_name is None or r.service == service_name)
+    ]
+    label = f"{project_name}:{service_name}" if service_name else project_name
+    if not matches:
+        print(f"Nothing tracked for '{label}'.")
+        return 0
+    stopped = 0
+    for rec in matches:
+        if not is_pid_matching(rec.pid, rec.create_time):
             remove_process(rec.project, rec.service, only_if_pid=rec.pid)
-            if ok:
-                print(f"{badge('OK')} Stopped {rec.project}:{rec.service} (PID {rec.pid}).")
-            else:
-                print_error(f"Failed to stop {rec.project}:{rec.service} (PID {rec.pid}).")
+            print(f"{badge('STALE')} Cleaned up old record for {rec.project}:{rec.service} (PID {rec.pid}).")
+            continue
+        ok = kill_process_tree(rec.pid)
+        remove_process(rec.project, rec.service, only_if_pid=rec.pid)
+        if ok:
+            stopped += 1
+            print(f"{badge('OK')} Stopped {rec.project}:{rec.service} (PID {rec.pid}).")
+        else:
+            print_error(f"Couldn't stop {rec.project}:{rec.service} (PID {rec.pid}).")
+    return stopped
+
+
+def _check_port_collisions(services: list) -> bool:
+    collisions: list[tuple[str, int]] = []
+    for svc in services:
+        if svc.port is not None and is_port_open(svc.port):
+            collisions.append((svc.name, svc.port))
+    if not collisions:
+        return False
+    for svc_name, port in collisions:
+        owners = describe_port_owners(port)
+        if owners:
+            owner_str = ", ".join(f"{img} (PID {pid})" for pid, img in owners)
+            why = f"Held by {owner_str}."
+        else:
+            why = ""
+        print_error(
+            f"Port {port} for '{svc_name}' is already in use.",
+            why=why,
+            fix="Run 'stackctl kill' to stop what's using it.",
+        )
+    return True
+
+
+def _wait_for_port_close(port: int, *, timeout_s: float = 2.0, interval_s: float = 0.1) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if not is_port_open(port):
+            return True
+        time.sleep(interval_s)
+    return not is_port_open(port)
+
+
+def _cmd_kill(
+    project_name: str | None,
+    service_name: str | None = None,
+    *,
+    assume_yes: bool,
+) -> int:
+    if project_name:
+        _stop_tracked(project_name, service_name)
         return 0
 
     projects = load_projects()
@@ -293,7 +437,7 @@ def _cmd_kill(project_name: str | None, *, assume_yes: bool) -> int:
                 candidates.append((port, pid, img))
 
     if not candidates:
-        print("No lingering dev-port Node/Python processes found.")
+        print("No leftover Node or Python processes found.")
         return 0
 
     print(
@@ -303,7 +447,7 @@ def _cmd_kill(project_name: str | None, *, assume_yes: bool) -> int:
             right_align={0, 1},
         )
     )
-    if not assume_yes and not confirm(f"Terminate these {len(candidates)} process(es)?"):
+    if not assume_yes and not confirm(f"Stop these {len(candidates)} process(es)?"):
         print("Cancelled.")
         return 0
 
@@ -313,16 +457,16 @@ def _cmd_kill(project_name: str | None, *, assume_yes: bool) -> int:
             continue
         killed.add(pid)
         if kill_process_tree(pid):
-            print(f"{badge('OK')} Terminated {img} (PID {pid}).")
+            print(f"{badge('OK')} Stopped {img} (PID {pid}).")
         else:
-            print_error(f"Failed to terminate {img} (PID {pid}).")
+            print_error(f"Couldn't stop {img} (PID {pid}).")
     return 0
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
     target = Path(args.path).expanduser().resolve()
     if not target.is_dir():
-        print_error(f"Directory does not exist: {target}")
+        print_error(f"Folder not found: {target}")
         return 1
 
     name = args.name or _slugify(target.name)
@@ -371,10 +515,7 @@ def _cmd_env(args: argparse.Namespace) -> int:
     projects = load_projects()
     proj = _get_project(projects, args.project)
     if not proj:
-        print_error(
-            f"Unknown project '{args.project}'.",
-            fix="Run 'stackctl list' to see configured projects.",
-        )
+        _unknown_project_error(args.project, projects)
         return 1
 
     audit = audit_env(proj)
@@ -407,7 +548,7 @@ def _cmd_env(args: argparse.Namespace) -> int:
         and not audit.missing_prompts
         and not args.rotate
     ):
-        print(f"{badge('OK')} All configured secrets and prompts are set.")
+        print(f"{badge('OK')} All secrets and settings are filled in.")
 
     if args.generate or args.rotate:
         if not _apply_env_fixes(proj, audit, rotate=args.rotate):
@@ -438,7 +579,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
 def _cmd_detect(args: argparse.Namespace) -> int:
     target = Path(args.path).expanduser().resolve()
     if not target.is_dir():
-        print_error(f"Directory does not exist: {target}")
+        print_error(f"Folder not found: {target}")
         return 1
     result = inspect_project(target)
     if not result.items:
@@ -501,7 +642,10 @@ def _cmd_internal_run(project_name: str, service_name: str) -> int:
         return 1
 
     cwd = resolve_contained(proj.path, svc.cwd, f"{proj.name}.{svc.name}.cwd")
-    proc = subprocess.Popen(list(svc.cmd), cwd=str(cwd))
+    popen_kwargs: dict[str, object] = {"cwd": str(cwd)}
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(_resolve_cmd(svc.cmd, cwd), **popen_kwargs)
     rec = ProcessRecord(
         project=proj.name,
         service=svc.name,
@@ -520,34 +664,104 @@ def _cmd_internal_run(project_name: str, service_name: str) -> int:
         remove_process(proj.name, svc.name, only_if_pid=proc.pid)
 
 
+def _report_launch(project_name: str, mode: str, count: int, proj_path: Path) -> None:
+    if mode == "wt":
+        print(f"{badge('UP')} Opened Windows Terminal tabs for '{project_name}'.")
+    elif mode == "wsl":
+        print(f"{badge('UP')} Opened WSL terminal in '{proj_path}'.")
+    elif mode == "tmux":
+        print(f"{badge('UP')} Opened tmux window(s) for '{project_name}'.")
+    elif mode == "terminal":
+        print(f"{badge('UP')} Opened terminal window(s) for '{project_name}'.")
+    elif mode == "direct":
+        print(f"{badge('UP')} Started {count} service(s) for '{project_name}'.")
+
+
+def _cmd_restart(
+    project_name: str,
+    service_name: str | None = None,
+    *,
+    wait: bool = False,
+) -> int:
+    projects = load_projects()
+    proj = _get_project(projects, project_name)
+    if not proj:
+        _unknown_project_error(project_name, projects)
+        return 1
+    if not proj.path.exists():
+        print_error(
+            f"Project folder not found: {proj.path}",
+            fix=f"Update '{project_name}.path' in {projects_path()}.",
+        )
+        return 1
+
+    services = _select_services(proj, service=service_name)
+    if services is None:
+        return 1
+    if not services:
+        print(f"{badge('OK')} No services configured for '{proj.name}'.")
+        return 0
+
+    stopped = _stop_tracked(proj.name, service_name)
+    if stopped > 0:
+        for svc in services:
+            if svc.port is not None:
+                _wait_for_port_close(svc.port)
+
+    if _check_port_collisions(services):
+        return 1
+
+    label = f"{proj.name}:{service_name}" if service_name else proj.name
+    mode = launch_services(proj.name, services, proj.path, wsl=proj.wsl)
+    _report_launch(label, mode, len(services), proj.path)
+
+    if wait:
+        wait_port = next((s.port for s in services if s.port is not None), None)
+        if wait_port is not None:
+            print(f"Waiting for localhost:{wait_port} ...")
+            try:
+                ready = wait_for_port(wait_port, timeout_s=15.0)
+            except KeyboardInterrupt:
+                ready = False
+            if not ready:
+                print_warn(f"Port {wait_port} did not respond within 15s.")
+    return 0
+
+
 def _cmd_start(
     project_name: str,
     *,
     no_code: bool,
     no_browser: bool,
     no_wait: bool = False,
+    service: str | None = None,
+    only_down: bool = False,
 ) -> int:
     projects = load_projects()
     proj = _get_project(projects, project_name)
     if not proj:
-        print_error(
-            f"Unknown project '{project_name}'.",
-            fix="Run 'stackctl list' or 'stackctl init' to configure it.",
-        )
+        _unknown_project_error(project_name, projects)
         return 1
     if not proj.path.exists():
         print_error(
-            f"Project path does not exist: {proj.path}",
+            f"Project folder not found: {proj.path}",
             fix=f"Update '{project_name}.path' in {projects_path()}.",
         )
         return 1
 
+    services = _select_services(proj, service=service, only_down=only_down)
+    if services is None:
+        return 1
+    if only_down and not services:
+        print(f"{badge('OK')} All services for '{proj.name}' are already running.")
+        return 0
+
     for db_rel in proj.db_checks:
         db_path = resolve_contained(proj.path, db_rel, f"{proj.name}.db_checks")
         if not db_path.exists():
-            print_warn(f"SQLite file missing: {db_rel}", "Verify migrations or seed data before requests.")
+            print_warn(f"SQLite file missing: {db_rel}", "Run migrations or seed the database first.")
         elif db_path.stat().st_size == 0:
-            print_warn(f"SQLite file is 0 bytes: {db_rel}", "Database exists but has no schema.")
+            print_warn(f"SQLite file is empty: {db_rel}", "Run migrations or seed the database first.")
 
     env_audit = audit_env(proj)
     if env_audit:
@@ -559,7 +773,7 @@ def _cmd_start(
         )
         if needs_env:
             print_warn(
-                f"Env check found missing or placeholder values in {proj.env.file}.",
+                f"{proj.env.file} is missing values or still has placeholders.",
                 f"Run 'stackctl env {proj.name} --generate' to fix.",
             )
             if confirm("Generate missing secrets / fill values now?"):
@@ -571,49 +785,44 @@ def _cmd_start(
                 f"Add '{proj.env.file}' to .gitignore.",
             )
 
-    collisions: list[tuple[str, int]] = []
-    for svc in proj.services:
-        if svc.port is not None and is_port_open(svc.port):
-            collisions.append((svc.name, svc.port))
-    if collisions:
-        for svc_name, port in collisions:
-            owners = describe_port_owners(port)
-            if owners:
-                owner_str = ", ".join(f"{img} (PID {pid})" for pid, img in owners)
-                why = f"Held by {owner_str}."
-            else:
-                why = ""
-            print_error(
-                f"Port {port} required by '{svc_name}' is already in use.",
-                why=why,
-                fix="Run 'stackctl kill' to free lingering dev ports.",
-            )
+    if _check_port_collisions(services):
         return 1
 
-    mode = launch_services(proj.name, list(proj.services), proj.path, wsl=proj.wsl)
-    if mode == "wt":
-        print(f"{badge('UP')} Opened Windows Terminal tabs for '{proj.name}'.")
-    elif mode == "wsl":
-        print(f"{badge('UP')} Opened WSL terminal in '{proj.path}'.")
-    elif mode == "direct":
-        print(f"{badge('UP')} Started {len(proj.services)} service(s) for '{proj.name}'.")
+    partial = service is not None or only_down
+    label = f"{proj.name}:{service}" if service else proj.name
+    mode = launch_services(proj.name, services, proj.path, wsl=proj.wsl)
+    _report_launch(label, mode, len(services), proj.path)
+
+    if partial:
+        return 0
 
     if not no_code and proj.editor:
         if not open_editor(proj.editor, proj.path):
             print_warn(f"Editor '{proj.editor}' not found on PATH.")
     if not no_browser and proj.url:
-        parsed_url = urlparse(proj.url)
-        target_port = parsed_url.port
-        if target_port and proj.services and not no_wait:
-            print(f"Waiting for localhost:{target_port} ...")
-            try:
-                ready = wait_for_port(target_port, timeout_s=15.0)
-            except KeyboardInterrupt:
-                ready = False
-            if not ready:
-                print_warn(
-                    f"Port {target_port} did not respond within 15s; opening browser anyway."
-                )
+        if services and not no_wait:
+            ports_to_wait: list[int] = [s.port for s in services if s.port is not None]
+            parsed_url = urlparse(proj.url)
+            if parsed_url.port and parsed_url.port not in ports_to_wait:
+                ports_to_wait.append(parsed_url.port)
+            deadline = time.monotonic() + 15.0
+            for port in ports_to_wait:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    print_warn(
+                        f"Port {port} wasn't ready after 15s. Opening browser anyway."
+                    )
+                    continue
+                print(f"Waiting for localhost:{port} ...")
+                try:
+                    ready = wait_for_port(port, timeout_s=remaining)
+                except KeyboardInterrupt:
+                    ready = False
+                    break
+                if not ready:
+                    print_warn(
+                        f"Port {port} wasn't ready after 15s. Opening browser anyway."
+                    )
         ok, detail = open_browser(proj.browser, proj.url)
         if not ok:
             print_warn(detail)
@@ -623,7 +832,16 @@ def _cmd_start(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="stackctl",
-        description="Lightweight local dev stack launcher and process manager.",
+        description="Start, check, and stop local dev stacks.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  sctl init                    Detect and save the current folder\n"
+            "  sctl myapp                   Start all services, editor, and browser\n"
+            "  sctl myapp --only-down       Start only services that aren't running\n"
+            "  sctl restart myapp api       Restart just one service\n"
+            "  sctl kill myapp              Stop tracked services for myapp"
+        ),
     )
     parser.add_argument("--version", action="version", version=f"stackctl {__version__}")
     sub = parser.add_subparsers(dest="command")
@@ -631,30 +849,36 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("list", help="List configured projects and port states.")
     sub.add_parser("status", help="Show tracked processes and active dev ports.")
 
-    p_kill = sub.add_parser("kill", help="Stop tracked project PIDs or lingering dev ports.")
+    p_kill = sub.add_parser("kill", help="Stop tracked services or leftover dev servers.")
     p_kill.add_argument("project", nargs="?", help="Project name (omit to scan dev ports).")
+    p_kill.add_argument("service", nargs="?", help="Optional service name to stop.")
     p_kill.add_argument("--yes", action="store_true", help="Skip confirmation prompt.")
 
-    p_init = sub.add_parser("init", help="Detect stack and add a project to projects.json.")
-    p_init.add_argument("path", nargs="?", default=".", help="Project directory (default: cwd).")
+    p_restart = sub.add_parser("restart", help="Restart a project or a single service.")
+    p_restart.add_argument("project", help="Project name.")
+    p_restart.add_argument("service", nargs="?", help="Optional service name to restart.")
+    p_restart.add_argument("--wait", action="store_true", help="Wait for the port to open.")
+
+    p_init = sub.add_parser("init", help="Detect the stack and add a project to projects.json.")
+    p_init.add_argument("path", nargs="?", default=".", help="Project folder (default: cwd).")
     p_init.add_argument("--name", help="Project key name.")
     p_init.add_argument("--browser", help="Browser preset (default/helium/brave/chrome/edge/firefox) or path.")
-    p_init.add_argument("--wsl", action="store_true", help="Mark project to open inside WSL 2.")
+    p_init.add_argument("--wsl", action="store_true", help="Open this project in WSL 2.")
 
-    p_env = sub.add_parser("env", help="Audit .env, generate secrets, or run setup commands.")
+    p_env = sub.add_parser("env", help="Check .env, generate secrets, or run setup commands.")
     p_env.add_argument("project", help="Project name.")
-    p_env.add_argument("--generate", action="store_true", help="Generate missing/placeholder secrets.")
+    p_env.add_argument("--generate", action="store_true", help="Generate missing or placeholder secrets.")
     p_env.add_argument("--rotate", action="store_true", help="Rotate all configured secrets.")
-    p_env.add_argument("--seed", action="store_true", help="Run configured setup_commands.")
+    p_env.add_argument("--seed", action="store_true", help="Run setup_commands.")
 
     p_cfg = sub.add_parser("config", help="Show, validate, or edit projects.json.")
-    p_cfg.add_argument("--check", action="store_true", help="Validate projects.json schema.")
+    p_cfg.add_argument("--check", action="store_true", help="Validate projects.json.")
     p_cfg.add_argument("--edit", action="store_true", help="Open projects.json in $EDITOR.")
 
     p_detect = sub.add_parser("detect", help="Preview detected stack and commands without saving.")
-    p_detect.add_argument("path", nargs="?", default=".", help="Project directory (default: cwd).")
+    p_detect.add_argument("path", nargs="?", default=".", help="Project folder (default: cwd).")
 
-    p_doc = sub.add_parser("doctor", help="Check local tools, terminal, editor, and browser.")
+    p_doc = sub.add_parser("doctor", help="Check installed tools, terminal, editor, and browser.")
     p_doc.add_argument("--browser", default="default", help="Browser preset or path to check.")
     p_doc.add_argument("--editor", default="code", help="Editor executable to check.")
 
@@ -670,6 +894,12 @@ def main(argv: list[str] | None = None) -> int:
         if raw_args and not raw_args[0].startswith("-") and raw_args[0] not in SUBCOMMANDS:
             start_parser = argparse.ArgumentParser(prog="stackctl <project>")
             start_parser.add_argument("project")
+            start_parser.add_argument("-s", "--service", help="Start only this service.")
+            start_parser.add_argument(
+                "--only-down",
+                action="store_true",
+                help="Start only services that are not currently running.",
+            )
             start_parser.add_argument("--no-code", action="store_true")
             start_parser.add_argument("--no-browser", action="store_true")
             start_parser.add_argument("--no-wait", action="store_true")
@@ -679,6 +909,8 @@ def main(argv: list[str] | None = None) -> int:
                 no_code=ns.no_code,
                 no_browser=ns.no_browser,
                 no_wait=ns.no_wait,
+                service=ns.service,
+                only_down=ns.only_down,
             )
 
         parser = _build_parser()
@@ -691,7 +923,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "status":
             return _cmd_status()
         if args.command == "kill":
-            return _cmd_kill(args.project, assume_yes=args.yes)
+            return _cmd_kill(args.project, args.service, assume_yes=args.yes)
+        if args.command == "restart":
+            return _cmd_restart(args.project, args.service, wait=args.wait)
         if args.command == "init":
             return _cmd_init(args)
         if args.command == "env":
